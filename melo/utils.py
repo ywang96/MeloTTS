@@ -1,4 +1,5 @@
 import os
+import time
 import glob
 import argparse
 import logging
@@ -19,8 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 
-def get_text_for_tts_infer(text, language_str, hps, device, symbol_to_id=None):
+def get_text_for_tts_infer(text, language_str, hps, device, symbol_to_id=None, profile=None):
+    t0 = time.perf_counter()
     norm_text, phone, tone, word2ph = clean_text(text, language_str)
+    t1 = time.perf_counter()
     phone, tone, language = cleaned_text_to_sequence(phone, tone, language_str, symbol_to_id)
 
     if hps.data.add_blank:
@@ -35,7 +38,9 @@ def get_text_for_tts_infer(text, language_str, hps, device, symbol_to_id=None):
         bert = torch.zeros(1024, len(phone))
         ja_bert = torch.zeros(768, len(phone))
     else:
+        tb0 = time.perf_counter()
         bert = get_bert(norm_text, word2ph, language_str, device)
+        tb1 = time.perf_counter()
         del word2ph
         assert bert.shape[-1] == len(phone), phone
 
@@ -55,6 +60,13 @@ def get_text_for_tts_infer(text, language_str, hps, device, symbol_to_id=None):
     phone = torch.LongTensor(phone)
     tone = torch.LongTensor(tone)
     language = torch.LongTensor(language)
+    # record timing if requested
+    if profile is not None:
+        profile.setdefault('text_clean', 0.0)
+        profile['text_clean'] += (t1 - t0)
+        if not getattr(hps.data, "disable_bert", False):
+            profile.setdefault('bert', 0.0)
+            profile['bert'] += (tb1 - tb0)
     return bert, ja_bert, phone, tone, language
 
 def load_checkpoint(checkpoint_path, model, optimizer=None, skip_optimizer=False):
