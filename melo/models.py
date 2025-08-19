@@ -1,4 +1,5 @@
 import math
+import time
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -979,45 +980,137 @@ class SynthesizerTrn(nn.Module):
         sdp_ratio=0,
         y=None,
         g=None,
+        profile=None,
     ):
         # x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, tone, language, bert)
         # g = self.gst(y)
+        # Conditional, more detailed profiling support (with CUDA sync for accuracy).
+        use_profile = profile is not None
+        use_cuda_sync = (
+            use_profile and torch.cuda.is_available() and hasattr(x, 'is_cuda') and x.is_cuda
+        )
+
+        # Speaker conditioning embedding timing
         if g is None:
+            t_g0 = time.perf_counter() if use_profile else None
             if self.n_speakers > 0:
                 g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
             else:
                 g = self.ref_enc(y.transpose(1, 2)).unsqueeze(-1)
+            if use_profile:
+                if use_cuda_sync:
+                    torch.cuda.synchronize()
+                t_g1 = time.perf_counter()
+                profile.setdefault('speaker_embed', 0.0)
+                profile['speaker_embed'] += (t_g1 - t_g0)
         if self.use_vc:
             g_p = None
         else:
             g_p = g
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_enc0 = time.perf_counter()
         x, m_p, logs_p, x_mask = self.enc_p(
             x, x_lengths, tone, language, bert, ja_bert, g=g_p
         )
-        logw = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w) * (
-            sdp_ratio
-        ) + self.dp(x, x_mask, g=g) * (1 - sdp_ratio)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_enc1 = time.perf_counter()
+        t_sdp0 = time.perf_counter()
+        sdp_out = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_sdp1 = time.perf_counter()
+        t_dp0 = time.perf_counter()
+        dp_out = self.dp(x, x_mask, g=g)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_dp1 = time.perf_counter()
+        logw = sdp_out * (sdp_ratio) + dp_out * (1 - sdp_ratio)
+        # Duration/mask preparation timing
+        t_len0 = time.perf_counter() if use_profile else None
         w = torch.exp(logw) * x_mask * length_scale
-        
         w_ceil = torch.ceil(w)
         y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
         y_mask = torch.unsqueeze(commons.sequence_mask(y_lengths, None), 1).to(
             x_mask.dtype
         )
         attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
+        if use_profile:
+            if use_cuda_sync:
+                torch.cuda.synchronize()
+            t_len1 = time.perf_counter()
+            profile.setdefault('lengths_masks', 0.0)
+            profile['lengths_masks'] += (t_len1 - t_len0)
+        t_path0 = time.perf_counter()
         attn = commons.generate_path(w_ceil, attn_mask)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_path1 = time.perf_counter()
 
+        t_prior0 = time.perf_counter() if use_profile else None
         m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(
             1, 2
         )  # [b, t', t], [b, t, d] -> [b, d, t']
         logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(
             1, 2
         )  # [b, t', t], [b, t, d] -> [b, d, t']
+        if use_profile:
+            if use_cuda_sync:
+                torch.cuda.synchronize()
+            t_prior1 = time.perf_counter()
+            profile.setdefault('prior_expansion', 0.0)
+            profile['prior_expansion'] += (t_prior1 - t_prior0)
 
+        t_z0 = time.perf_counter()
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_z1 = time.perf_counter()
+        t_flow0 = time.perf_counter()
         z = self.flow(z_p, y_mask, g=g, reverse=True)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_flow1 = time.perf_counter()
+        t_dec0 = time.perf_counter()
         o = self.dec((z * y_mask)[:, :, :max_len], g=g)
+        if use_cuda_sync:
+            torch.cuda.synchronize()
+        t_dec1 = time.perf_counter()
         # print('max/min of o:', o.max(), o.min())
+        if profile is not None:
+            # High-level component timings
+            profile.setdefault('enc_p', 0.0)
+            profile['enc_p'] += (t_enc1 - t_enc0)
+            profile.setdefault('sdp', 0.0)
+            profile['sdp'] += (t_sdp1 - t_sdp0)
+            profile.setdefault('dp', 0.0)
+            profile['dp'] += (t_dp1 - t_dp0)
+            profile.setdefault('generate_path', 0.0)
+            profile['generate_path'] += (t_path1 - t_path0)
+            profile.setdefault('z_sampling', 0.0)
+            profile['z_sampling'] += (t_z1 - t_z0)
+            profile.setdefault('flow_reverse', 0.0)
+            profile['flow_reverse'] += (t_flow1 - t_flow0)
+            profile.setdefault('decoder', 0.0)
+            profile['decoder'] += (t_dec1 - t_dec0)
+            # Optional end-to-end measurement for this call (with sync if CUDA)
+            # The API currently times infer externally; keep this as an additive metric.
+            if use_profile:
+                # Approximate end-to-end as sum of tracked components (avoids double-syncs)
+                total_est = (
+                    (t_enc1 - t_enc0)
+                    + (t_sdp1 - t_sdp0)
+                    + (t_dp1 - t_dp0)
+                    + (t_len1 - t_len0 if 't_len1' in locals() and 't_len0' in locals() else 0.0)
+                    + (t_path1 - t_path0)
+                    + (t_prior1 - t_prior0 if 't_prior1' in locals() and 't_prior0' in locals() else 0.0)
+                    + (t_z1 - t_z0)
+                    + (t_flow1 - t_flow0)
+                    + (t_dec1 - t_dec0)
+                )
+                profile.setdefault('infer_components_sum', 0.0)
+                profile['infer_components_sum'] += total_est
         return o, attn, y_mask, (z, z_p, m_p, logs_p)
 
     def voice_conversion(self, y, y_lengths, sid_src, sid_tgt, tau=1.0):        
